@@ -346,6 +346,12 @@ gateway-signin:
 	$(COMPOSE) --profile tools run --rm tools -c 'KC_BOOTSTRAP_ADMIN_USERNAME="$${KC_ADMIN_USER:-admin}" KC_BOOTSTRAP_ADMIN_PASSWORD="$$KC_ADMIN_PASSWORD" python3 /tools/gateway_admin_client.py'
 	$(COMPOSE) up -d --force-recreate gateway-config gateway
 
+# A new domain for the realms' clients (docs/novo-dominio.md): the new
+# addresses beside the old ones. Dry run unless APPLY=1.
+#   make realm-domain OLD=kulpay.pavulla.com NEW=kulpay.alternative.co.mz [APPLY=1]
+realm-domain:
+	$(COMPOSE) --profile tools run --rm -e OLD_DOMAIN="$(OLD)" -e NEW_DOMAIN="$(NEW)" -e APPLY="$(APPLY)" tools -c 'KC_BOOTSTRAP_ADMIN_USERNAME="$${KC_ADMIN_USER:-admin}" KC_BOOTSTRAP_ADMIN_PASSWORD="$$KC_ADMIN_PASSWORD" python3 /tools/realm_domain.py'
+
 # The test platform's sign-in: its secrets into .env, its realm, roles and
 # client in Keycloak, the manager's account (TESTES_GESTOR_EMAIL, password
 # printed once), then the platform recreated to read them. Safe to repeat.

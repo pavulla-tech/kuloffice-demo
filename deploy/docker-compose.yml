@@ -891,6 +891,9 @@ services:
     # and this sends that hostname straight to the host's Apache.
     extra_hosts:
       - "${KULOFFICE_PUBLIC_HOST:-core.kulpay.pavulla.com}:${STACK_GATEWAY:-10.250.0.1}"
+      # After a domain move (docs/novo-dominio.md), the previous name: webhooks
+      # registered before it still post there.
+      - "${KULOFFICE_PREVIOUS_PUBLIC_HOST:-core.kulpay.pavulla.com}:${STACK_GATEWAY:-10.250.0.1}"
     environment:
       SOLANGE_DATABASE_URL: *solange-db
       SOLANGE_LISTEN: ":8090"
