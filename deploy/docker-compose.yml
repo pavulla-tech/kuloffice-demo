@@ -503,6 +503,20 @@ services:
       timeout: 5s
       retries: 6
 
+  # The Gateway image's simulated suppliers (dev only; profile supply-stub):
+  # EDM's CMS–Vending interface under /edm and KulPay's biller contract under
+  # /biller, at http://supply-stub:8095 inside this network, no published
+  # port. In memory, no real money: a restart forgets its payments and refills
+  # its float. scripts/edm-sandbox.sh starts it and registers EDM_SANDBOX
+  # (Credelec) at the Gateway. Never in production.
+  supply-stub:
+    <<: *restart
+    image: ${GATEWAY_IMAGE:-localhost/kulpay-gateway}:${GATEWAY_TAG:?set GATEWAY_TAG}
+    profiles: ["supply-stub"]
+    command: ["supply-stub", "--addr", ":8095"]
+    environment:
+      KULPAY_STUB_BILLER_KEY: ${KULPAY_STUB_BILLER_KEY:-sandbox-biller-key}
+
   # The platform test's plan and tracker (kulpay-testes): one Node process and
   # one SQLite file. Apache authenticates (apache/testes.conf) and forwards the
   # user as X-Remote-User; nothing else reaches it.

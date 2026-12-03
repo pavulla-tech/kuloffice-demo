@@ -6,7 +6,7 @@
 .PHONY: help setup sync-env clean-env-backups config check-images \
         images push bundle load theme license \
         start start-portal start-website stop restart logs ps update clean reset-blnk \
-        init operator gateway-signin solange-kulpay gateway-kuloffice cash-deposits gateway-billers simulator-bank psp-provision qa-fixtures \
+        init operator gateway-signin solange-kulpay gateway-kuloffice cash-deposits gateway-billers edm-sandbox simulator-bank psp-provision qa-fixtures \
         deploy rollback releases status migrations health backup restore
 
 ENV_FILE ?= .env
@@ -60,6 +60,7 @@ help:
 	@echo "  make platform-wallet    KulPay balance at the Gateway checkout for KulPay's own purchases"
 	@echo "  make cash-deposits      partner cash deposits credit KulPay accounts (live; dev only)"
 	@echo "  make gateway-billers    billers approved in the back office provisioned at the Gateway"
+	@echo "  make edm-sandbox        dev: EDM simulator as biller EDM_SANDBOX (Credelec) at the Gateway"
 	@echo "  make simulator-bank     the PSP simulator as a certified partner bank (SIMBANK=plan|apply|rollback)"
 	@echo "  make psp-provision PSP=<yaml>  a partner bank from its filled file (STEP=plan|apply|rollback)"
 	@echo "  make operator EMAIL=… FIRST=… LAST=… [ROLE=Revisores|ADMIN] [SOLANGE=viewer,developer] [GATEWAY=1]"
@@ -197,7 +198,7 @@ start-website: check-images
 	$(COMPOSE) --profile website up -d website
 
 stop:
-	$(COMPOSE) --profile portal --profile website down
+	$(COMPOSE) --profile portal --profile website --profile supply-stub down
 
 # Recreates: a plain restart keeps a container's old environment.
 restart:
@@ -209,10 +210,10 @@ F ?= 1
 N ?= 200
 SINCE ?=
 logs:
-	$(COMPOSE) --profile portal --profile website logs $(if $(filter 1,$(F)),-f) --tail=$(N) $(if $(SINCE),--since $(SINCE)) $(S)
+	$(COMPOSE) --profile portal --profile website --profile supply-stub logs $(if $(filter 1,$(F)),-f) --tail=$(N) $(if $(SINCE),--since $(SINCE)) $(S)
 
 ps:
-	$(COMPOSE) --profile portal --profile website ps -a
+	$(COMPOSE) --profile portal --profile website --profile supply-stub ps -a
 
 update: check-images
 	$(COMPOSE) pull --ignore-pull-failures
@@ -223,7 +224,7 @@ update: check-images
 clean:
 	@printf 'This deletes every database and every stored file. Type DESTROY to continue: '; \
 	read answer; [ "$$answer" = "DESTROY" ] || { echo "aborted"; exit 1; }
-	$(COMPOSE) --profile portal --profile tools down -v
+	$(COMPOSE) --profile portal --profile tools --profile supply-stub down -v
 
 # Development/installation reset for the financial core. This is intentionally
 # whole-database replacement: no partial ledger cleanup or additive repair.
@@ -283,6 +284,13 @@ cash-deposits:
 gateway-billers:
 	@grep -q '^KULOFFICE_INCOMING_TRANSFERS_ENABLED=true' $(ENV_FILE) || { echo "turn incoming transfers on first (KULOFFICE_INCOMING_TRANSFERS_ENABLED=true): the billers' status comes on its webhook" >&2; exit 1; }
 	@GATEWAY_BILLER_PROVISIONING=1 ENV_FILE=$(ENV_FILE) COMPOSE="docker compose --env-file $(ENV_FILE)" sh scripts/gateway-kuloffice.sh
+
+# Dev only: EDM's simulator (the Gateway image's supply stub) as biller
+# EDM_SANDBOX, product CREDELEC, in live and test mode, activated by the
+# operator and checker keys. Safe to repeat. Then publish its offering in the
+# back office (Pagamentos → Contas e serviços).
+edm-sandbox:
+	@ENV_FILE=$(ENV_FILE) COMPOSE="docker compose --env-file $(ENV_FILE)" sh scripts/edm-sandbox.sh
 
 # Any partner bank from its filled provisioning file (copied from
 # ../bank-deploy/provisioning/*.example.yaml, kept outside git, its evidence
