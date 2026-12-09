@@ -7,7 +7,8 @@
         images push bundle load theme license \
         start start-portal start-website stop restart logs ps update clean reset-blnk \
         init operator gateway-signin solange-kulpay gateway-kuloffice cash-deposits gateway-billers edm-sandbox simulator-bank psp-provision qa-fixtures \
-        deploy rollback releases status migrations health backup restore
+        deploy rollback releases status migrations health backup restore \
+        txkeeper-start txkeeper-stop txkeeper-status txkeeper-logs txkeeper-backup
 
 ENV_FILE ?= .env
 ENV_EXAMPLE ?= .env.example
@@ -51,8 +52,15 @@ help:
 	@echo "  make migrations         the SQL files for existing tables, run or pending (DB=kuloffice)"
 	@echo "  make health [U=web]     check the running units"
 	@echo "  make backup DB=kuloffice / make restore DB=kuloffice FILE=… YES=1"
-	@echo "  make clean              remove containers AND volumes (every database)"
+	@echo "  make clean              remove containers AND volumes (every database but the live customers' copy)"
 	@echo "  make reset-blnk YES=DESTROY  back up and rebuild only BLNK's complete ledger"
+	@echo ""
+	@echo "Live customers' backup (docs/txkeeper.md; survives clean, resets and wipes)"
+	@echo "  make txkeeper-start     make its volume and passwords if missing, start or update it"
+	@echo "  make txkeeper-status    its last cycle, versions stored, local copies"
+	@echo "  make txkeeper-logs      follow it and the nightly off-server copy"
+	@echo "  make txkeeper-backup    an encrypted off-server copy now"
+	@echo "  make txkeeper-stop      stop it (its data stays)"
 	@echo ""
 	@echo "Provisioning (on the server, after start)"
 	@echo "  make init               realms, clients, kuloffice license and identity providers"
@@ -186,8 +194,16 @@ license:
 
 # ── run (server) ──────────────────────────────────────────────────────────────
 
+# The live customers' backup (profile txkeeper) comes up with the stack once
+# make txkeeper-start made its volume.
+TXKEEPER_VOLUME = $$(sed -n 's/^TXKEEPER_VOLUME=//p' $(ENV_FILE) | tail -1 | grep . || echo kulpay-txkeeper-data)
+TXKEEPER_SERVICES = txkeeper-db txkeeper-setup txkeeper txkeeper-offsite
+TXKEEPER_UP = if docker volume inspect "$(TXKEEPER_VOLUME)" > /dev/null 2>&1; then \
+	$(COMPOSE) --profile txkeeper up -d $(TXKEEPER_SERVICES); fi
+
 start: check-images
 	$(COMPOSE) up -d
+	@$(TXKEEPER_UP)
 
 start-portal: check-images
 	@set -a; . ./$(ENV_FILE); set +a; [ -n "$${KULPORTAL_TAG:-}" ] || { echo "KULPORTAL_TAG is empty in $(ENV_FILE)" >&2; exit 1; }
@@ -198,7 +214,7 @@ start-website: check-images
 	$(COMPOSE) --profile website up -d website
 
 stop:
-	$(COMPOSE) --profile portal --profile website --profile supply-stub down
+	$(COMPOSE) --profile portal --profile website --profile supply-stub --profile txkeeper down
 
 # Recreates: a plain restart keeps a container's old environment.
 restart:
@@ -210,21 +226,26 @@ F ?= 1
 N ?= 200
 SINCE ?=
 logs:
-	$(COMPOSE) --profile portal --profile website --profile supply-stub logs $(if $(filter 1,$(F)),-f) --tail=$(N) $(if $(SINCE),--since $(SINCE)) $(S)
+	$(COMPOSE) --profile portal --profile website --profile supply-stub --profile txkeeper logs $(if $(filter 1,$(F)),-f) --tail=$(N) $(if $(SINCE),--since $(SINCE)) $(S)
 
 ps:
-	$(COMPOSE) --profile portal --profile website --profile supply-stub ps -a
+	$(COMPOSE) --profile portal --profile website --profile supply-stub --profile txkeeper ps -a
 
 update: check-images
 	$(COMPOSE) pull --ignore-pull-failures
 	$(COMPOSE) up -d
+	@$(TXKEEPER_UP)
 
 # Destroys every database: Keycloak's users and passkeys, kuloffice's accounts,
-# Solange's codes, and the files in MinIO.
+# Solange's codes, and the files in MinIO. Not the live customers' copy: its
+# volume is external (down -v leaves it) and its nightly copies are in a host
+# directory; the keeper's containers stop and come back with make start.
 clean:
 	@printf 'This deletes every database and every stored file. Type DESTROY to continue: '; \
 	read answer; [ "$$answer" = "DESTROY" ] || { echo "aborted"; exit 1; }
-	$(COMPOSE) --profile portal --profile tools --profile supply-stub down -v
+	$(COMPOSE) --profile portal --profile tools --profile supply-stub --profile txkeeper down -v
+	@if docker volume inspect "$(TXKEEPER_VOLUME)" > /dev/null 2>&1; then \
+		echo "kept: $(TXKEEPER_VOLUME) (the live customers' copy); make start brings its keeper back"; fi
 
 # Development/installation reset for the financial core. This is intentionally
 # whole-database replacement: no partial ledger cleanup or additive repair.
@@ -408,3 +429,39 @@ backup:
 restore:
 	@[ -n "$(DB)" ] && [ -n "$(FILE)" ] || { echo "usage: make restore DB=<database> FILE=<backup> YES=1" >&2; exit 1; }
 	@$(KULPAY) restore $(DB) $(FILE) $(if $(YES),--yes)
+
+# ── live customers' backup (server; docs/txkeeper.md) ─────────────────────────
+#
+# The volume is external: made here, once, and never removed by compose (no
+# down -v, make clean or reset touches it). Only a person removing the docker
+# volume by hand deletes it.
+
+txkeeper-start: check-images
+	@$(KULPAY) secrets
+	@set -a; . ./$(ENV_FILE); set +a; \
+		[ -n "$${TXKEEPER_TAG:-$${KULOFFICE_TAG:-}}" ] || { echo "KULOFFICE_TAG (or TXKEEPER_TAG) is empty in $(ENV_FILE)" >&2; exit 1; }; \
+		dir="$${TXKEEPER_BACKUP_DIR:-/srv/kulpay/txkeeper-backups}"; \
+		mkdir -p "$$dir" && chmod 700 "$$dir" || { echo "cannot make $$dir (sudo?)" >&2; exit 1; }; \
+		[ -n "$${TXKEEPER_OFFSITE_TARGET:-}" ] || echo "WARNING: TXKEEPER_OFFSITE_TARGET is empty: copies stay on this server only"; \
+		[ -n "$${TXKEEPER_AGE_RECIPIENT:-}" ] || echo "WARNING: TXKEEPER_AGE_RECIPIENT is empty: nightly copies are unencrypted and never sent"
+	@docker volume inspect "$(TXKEEPER_VOLUME)" > /dev/null 2>&1 || \
+		{ docker volume create "$(TXKEEPER_VOLUME)" > /dev/null && echo "created volume $(TXKEEPER_VOLUME)"; }
+	$(COMPOSE) --profile txkeeper up -d --force-recreate $(TXKEEPER_SERVICES)
+
+txkeeper-stop:
+	$(COMPOSE) --profile txkeeper stop txkeeper txkeeper-offsite txkeeper-db
+
+txkeeper-status:
+	@$(COMPOSE) --profile txkeeper ps -a $(TXKEEPER_SERVICES)
+	@echo ""
+	@$(COMPOSE) --profile txkeeper exec -T txkeeper wget -q -O - http://127.0.0.1:8080/healthz || echo "txkeeper: no healthy cycle lately (make txkeeper-logs)"
+	@echo ""
+	@$(COMPOSE) --profile txkeeper exec -T txkeeper-db psql -U postgres -d txkeeper -c \
+		"SELECT source_db, source_table, count(*) AS versions, count(DISTINCT source_id) AS source_rows, max(copied_at) AS last_copied FROM row_versions GROUP BY 1, 2 ORDER BY 1, 2"
+	@set -a; . ./$(ENV_FILE); set +a; ls -lt "$${TXKEEPER_BACKUP_DIR:-/srv/kulpay/txkeeper-backups}" 2> /dev/null | head -6
+
+txkeeper-logs:
+	$(COMPOSE) --profile txkeeper logs $(if $(filter 1,$(F)),-f) --tail=$(N) txkeeper txkeeper-setup txkeeper-offsite
+
+txkeeper-backup:
+	$(COMPOSE) --profile txkeeper run --rm --no-deps txkeeper-offsite once

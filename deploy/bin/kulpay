@@ -304,11 +304,29 @@ db_dump() { # database file
 
 db_wipe() {
   pg -c "DROP DATABASE IF EXISTS $1 WITH (FORCE)" -c "CREATE DATABASE $1 OWNER $1"
+  txkeeper_grants "$1"
 }
 
 db_restore() { # database file
   db_wipe "$1"
   gunzip -c "$2" | pg -d "$1" > /dev/null
+  txkeeper_grants "$1"
+}
+
+# The live customers' backup reads kuloffice's and the Gateway's databases as
+# txkeeper_reader (docs/txkeeper.md). Its grants live in the database, so a
+# database made again (a reset, a restore) gets them back here, before its
+# service creates its tables: SELECT on what is there, and by default on what
+# its owner or postgres creates later. Nothing when the role was never made.
+txkeeper_grants() { # database
+  local role=txkeeper_reader
+  case $1 in kuloffice | gateway) ;; *) return 0 ;; esac
+  [[ $(pg -tA -c "SELECT 1 FROM pg_roles WHERE rolname = '$role'") == 1 ]] || return 0
+  pg -d "$1" -c "GRANT CONNECT ON DATABASE $1 TO $role" -c "GRANT USAGE ON SCHEMA public TO $role" \
+    -c "GRANT SELECT ON ALL TABLES IN SCHEMA public TO $role" \
+    -c "ALTER DEFAULT PRIVILEGES FOR ROLE $1 IN SCHEMA public GRANT SELECT ON TABLES TO $role" \
+    -c "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO $role" > /dev/null ||
+    say "warning: the live customers' backup could not be given read access to $1 again (make txkeeper-start does it)"
 }
 
 backup_db() { # database label → prints the file
@@ -586,6 +604,17 @@ kuloffice_secrets() {
 # (checker) key, the simulator's provider-settlement upload key (dev), the
 # cash-deposit lookup key and secret, the operator sessions' key (its own,
 # never a webhook secret), and the report signing key (an Ed25519 seed, base64).
+# The live customers' backup's passwords (docs/txkeeper.md), made once into
+# .env (not shown): its own Postgres's superuser, its writer and the read-only
+# role on the shared Postgres. Hex, so they sit in connection strings as is.
+txkeeper_secrets() {
+  local k
+  for k in TXKEEPER_DB_ROOT_PASSWORD TXKEEPER_WRITER_PASSWORD TXKEEPER_READER_PASSWORD; do
+    [[ -n $(env_get "$k" || true) ]] ||
+      env_set "$k" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  done
+}
+
 gateway_secrets() {
   [[ -n $(env_get GATEWAY_ACCOUNT_ID || true) ]] ||
     env_set GATEWAY_ACCOUNT_ID "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-27)"
@@ -983,6 +1012,6 @@ case $command in
   provision) cmd_provision ;;
   operator-roles) cmd_operator_roles "$@" ;;
   qa-fixtures) cmd_qa_fixtures "$@" ;;
-  secrets) gateway_secrets; kuloffice_secrets; say "generated values present in $ENV_FILE (not shown)" ;;
+  secrets) gateway_secrets; kuloffice_secrets; txkeeper_secrets; say "generated values present in $ENV_FILE (not shown)" ;;
   *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; [[ $command == help ]] ;;
 esac

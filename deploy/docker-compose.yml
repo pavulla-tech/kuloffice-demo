@@ -40,6 +40,12 @@ volumes:
   testes-data:
   minio-data:
   token-panel-data:
+  # The live customers' backup (txkeeper, docs/txkeeper.md). External: made
+  # once by `make txkeeper-start`, never by compose, so no `down -v` (make
+  # clean), reset or wipe of this stack removes it.
+  txkeeper-data:
+    external: true
+    name: ${TXKEEPER_VOLUME:-kulpay-txkeeper-data}
 
 services:
   # One Postgres for every service, each with its own database and role
@@ -994,3 +1000,97 @@ services:
       KULOFFICE_URL: http://kuloffice:8080
       GATEWAY_MANAGEMENT_URL: http://gateway:9091/v1
       GATEWAY_KULOFFICE_EVENT_URL: http://kuloffice:8080/v1/integrations/kulpay-gateway/events
+
+  # ---- live customers' backup (profile txkeeper; docs/txkeeper.md) ----------------
+
+  # Its own Postgres on its own external volume: the copy of every money
+  # record of the accounts marked live in the back office, append-only. No
+  # port: nothing outside this network reaches it.
+  txkeeper-db:
+    <<: *restart
+    profiles: ["txkeeper"]
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TXKEEPER_DB_ROOT_PASSWORD:-}
+      POSTGRES_DB: txkeeper
+    volumes:
+      - txkeeper-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d txkeeper"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Safe to repeat, at every start: the store's table, its append-only
+  # trigger and the writer role (INSERT and SELECT only); the read-only role
+  # on kuloffice's and the Gateway's databases (bin/kulpay grants it again
+  # after a reset wipes one).
+  txkeeper-setup:
+    profiles: ["txkeeper"]
+    image: ${KULOFFICE_IMAGE:-developerspavs/kulpay-kuloffice}:${TXKEEPER_TAG:-${KULOFFICE_TAG:-unset}}
+    networks: [kulpay]
+    depends_on:
+      db: { condition: service_healthy }
+      txkeeper-db: { condition: service_healthy }
+    entrypoint: ["kuloffice-txkeeper"]
+    command: ["setup"]
+    environment:
+      TXKEEPER_STORE_ADMIN_DSN: "host=txkeeper-db port=5432 dbname=txkeeper user=postgres password='${TXKEEPER_DB_ROOT_PASSWORD:-}' sslmode=disable"
+      TXKEEPER_WRITER_PASSWORD: ${TXKEEPER_WRITER_PASSWORD:-}
+      TXKEEPER_SOURCE_ADMIN_DSN: "host=db port=5432 dbname=postgres user=postgres password='${DB_ROOT_PASSWORD:-}' sslmode=disable"
+      TXKEEPER_READER_PASSWORD: ${TXKEEPER_READER_PASSWORD:-}
+      TXKEEPER_READER_DATABASES: kuloffice:kuloffice,gateway:gateway
+
+  # Every minute: the live accounts' rows, read as txkeeper_reader (SELECT
+  # only, read-only sessions), stored as new versions when they changed.
+  # The kuloffice image's second binary; TXKEEPER_TAG pins it, else it
+  # follows KULOFFICE_TAG when recreated (make txkeeper-start).
+  txkeeper:
+    <<: *restart
+    profiles: ["txkeeper"]
+    image: ${KULOFFICE_IMAGE:-developerspavs/kulpay-kuloffice}:${TXKEEPER_TAG:-${KULOFFICE_TAG:-unset}}
+    depends_on:
+      txkeeper-setup: { condition: service_completed_successfully }
+    entrypoint: ["kuloffice-txkeeper"]
+    command: ["run"]
+    environment:
+      TXKEEPER_SOURCE_DSN: "host=db port=5432 dbname=kuloffice user=txkeeper_reader password='${TXKEEPER_READER_PASSWORD:-}' sslmode=disable"
+      TXKEEPER_GATEWAY_DSN: "host=db port=5432 dbname=gateway user=txkeeper_reader password='${TXKEEPER_READER_PASSWORD:-}' sslmode=disable"
+      TXKEEPER_STORE_DSN: "host=txkeeper-db port=5432 dbname=txkeeper user=txkeeper_writer password='${TXKEEPER_WRITER_PASSWORD:-}' sslmode=disable"
+      TXKEEPER_INTERVAL: ${TXKEEPER_INTERVAL:-1m}
+      TXKEEPER_FULL_EVERY: ${TXKEEPER_FULL_EVERY:-1h}
+      TXKEEPER_HTTP_ADDR: ":8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 3m
+
+  # Nightly (TXKEEPER_BACKUP_AT, UTC): pg_dump of the keeper's database,
+  # encrypted to TXKEEPER_AGE_RECIPIENT, the last TXKEEPER_BACKUP_KEEP kept in
+  # TXKEEPER_BACKUP_DIR on the host (outside every volume), then copied by scp
+  # to TXKEEPER_OFFSITE_TARGET. Without a target it keeps the local copies
+  # and logs a loud warning every night.
+  txkeeper-offsite:
+    <<: *restart
+    profiles: ["txkeeper"]
+    image: postgres:17-alpine
+    depends_on:
+      txkeeper-db: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "/scripts/txkeeper-offsite.sh"]
+    environment:
+      PGHOST: txkeeper-db
+      PGUSER: postgres
+      PGPASSWORD: ${TXKEEPER_DB_ROOT_PASSWORD:-}
+      PGDATABASE: txkeeper
+      TXKEEPER_BACKUP_AT: ${TXKEEPER_BACKUP_AT:-02:30}
+      TXKEEPER_BACKUP_KEEP: ${TXKEEPER_BACKUP_KEEP:-14}
+      TXKEEPER_AGE_RECIPIENT: ${TXKEEPER_AGE_RECIPIENT:-}
+      TXKEEPER_OFFSITE_TARGET: ${TXKEEPER_OFFSITE_TARGET:-}
+      TXKEEPER_OFFSITE_PORT: ${TXKEEPER_OFFSITE_PORT:-22}
+    volumes:
+      - ./scripts/txkeeper-offsite.sh:/scripts/txkeeper-offsite.sh:ro
+      - ${TXKEEPER_BACKUP_DIR:-/srv/kulpay/txkeeper-backups}:/backups
+      - ${TXKEEPER_OFFSITE_SSH_KEY:-/dev/null}:/run/txkeeper/ssh_key:ro

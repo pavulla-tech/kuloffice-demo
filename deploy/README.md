@@ -19,6 +19,7 @@ The whole of KulPay on one server, in one compose stack:
 | `db` | — | — | Postgres 17: one isolated database and role each for kuloffice, Keycloak, Solange, BLNK, the gateway |
 | `blnk-redis`, `blnk-typesense` | — | — | BLNK's durable queue and rebuildable search projection; internal only |
 | `minio`, `fileserver` | — | — | MinIO behind KulPay's own boquisso file server, where kuloffice keeps KYC files |
+| `txkeeper`, `txkeeper-db`, `txkeeper-offsite` | — | — | Profile `txkeeper`: the live customers' money records copied every minute, append-only, into their own Postgres on an external volume no reset or `make clean` removes, and encrypted off the server every night ([docs/txkeeper.md](docs/txkeeper.md)) |
 | `tools` | — | — | Provisioning, run on demand (`make init`, `make operator`) |
 
 Every port is bound to `127.0.0.1`; Apache on the host terminates TLS and
@@ -639,6 +640,9 @@ at `KULPORTAL_PUBLIC_URL`. Reviewers are operators: `make operator`.
   always matches. Edits there last until the next Keycloak deploy; change
   intaka's `demo/theme` instead.
 - **`make clean` deletes every database and stored file**, and asks first.
+  The live customers' copy (`txkeeper`) is the exception: its volume is
+  external and its nightly copies are in a host directory
+  ([docs/txkeeper.md](docs/txkeeper.md)).
 - **The token panel holds live tokens.** Never serve it without the password.
 - **The PSP simulator approves top-ups.** Never serve it without the password,
   and never run it on a server whose gateway holds real provider credentials.
